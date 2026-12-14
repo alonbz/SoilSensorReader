@@ -36,6 +36,11 @@
             android:label="היסטוריית חיישן" />
 
         <activity
+            android:name=".PlotHistoryActivity"
+            android:exported="false"
+            android:label="היסטוריית חלקות" />
+
+        <activity
             android:name=".CrashActivity"
             android:exported="false"
             android:process=":crash" />
