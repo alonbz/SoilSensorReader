@@ -4,10 +4,14 @@ import android.content.Intent
 import android.content.SharedPreferences
 import android.os.Bundle
 import android.view.View
+import android.widget.ArrayAdapter
+import android.widget.AutoCompleteTextView
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.PopupMenu
+import android.widget.Spinner
+import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
@@ -21,6 +25,10 @@ class MainActivity : AppCompatActivity() {
     companion object {
         private const val KEY_SAVE_INTERVAL_SUFFIX = ":interval_minutes"
         private const val DEFAULT_SAVE_INTERVAL_MINUTES = 5
+
+        private const val DEFAULT_CONTINUOUS_POLL_MS = 2000L
+        private const val KEY_PLOT_SAMPLE_INTERVAL_MS = "plot_mode_sample_interval_ms"
+        private const val DEFAULT_PLOT_SAMPLE_INTERVAL_MS = 5000L
     }
 
     private lateinit var usbHelper: UsbSerialHelper
@@ -39,12 +47,26 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvLastUpdate: TextView
     private lateinit var tvSensorId: TextView
 
+    private lateinit var switchPlotMode: Switch
+    private lateinit var layoutPlotPanel: View
+    private lateinit var etPlotName: AutoCompleteTextView
+    private lateinit var btnStartPlot: Button
+    private lateinit var btnStopPlot: Button
+    private lateinit var btnCancelPlot: Button
+    private lateinit var tvPlotStatus: TextView
+
     /** Stable key (VID:PID + serial) of whichever sensor is currently connected, or null if none. */
     private var currentDeviceKey: String? = null
     private var currentDeviceDisplayInfo: String = ""
 
     /** Per-sensor throttling: last time (millis) we actually persisted a sample for that sensor. */
     private val lastSavedAt = mutableMapOf<String, Long>()
+
+    // --- Plot Mode: multi-plot fieldwork (see showAppMenu -> menu_plot_* and the plot panel) ---
+    private var plotModeEnabled = false
+    private var plotSessionActive = false
+    private var plotSessionStartMillis = 0L
+    private val plotSamples = mutableListOf<SoilSensorReading>()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -66,17 +88,33 @@ class MainActivity : AppCompatActivity() {
         tvLastUpdate = findViewById(R.id.tvLastUpdate)
         tvSensorId = findViewById(R.id.tvSensorId)
 
+        switchPlotMode = findViewById(R.id.switchPlotMode)
+        layoutPlotPanel = findViewById(R.id.layoutPlotPanel)
+        etPlotName = findViewById(R.id.etPlotName)
+        btnStartPlot = findViewById(R.id.btnStartPlot)
+        btnStopPlot = findViewById(R.id.btnStopPlot)
+        btnCancelPlot = findViewById(R.id.btnCancelPlot)
+        tvPlotStatus = findViewById(R.id.tvPlotStatus)
+        setupPlotModeUi()
+
         findViewById<View>(R.id.btnMenu).setOnClickListener { showAppMenu(it) }
 
         usbHelper = UsbSerialHelper(
             context = this,
             slaveAddress = 1,
             baudRate = 9600,
-            pollIntervalMs = 2000L,
+            initialPollIntervalMs = DEFAULT_CONTINUOUS_POLL_MS,
             onReadingReceived = { reading ->
                 runOnUiThread {
                     updateUi(reading)
-                    maybeSaveReading(reading)
+                    if (plotModeEnabled) {
+                        if (plotSessionActive) {
+                            plotSamples.add(reading)
+                            updatePlotStatusText()
+                        }
+                    } else {
+                        maybeSaveReading(reading)
+                    }
                 }
             },
             onStatus = { message -> runOnUiThread { tvStatus.text = message } },
@@ -120,11 +158,174 @@ class MainActivity : AppCompatActivity() {
             when (item.itemId) {
                 R.id.menu_sensor_settings -> showSensorSettingsDialog()
                 R.id.menu_history -> openHistory()
+                R.id.menu_plot_sampling_settings -> showPlotSamplingSettingsDialog()
+                R.id.menu_plot_history -> startActivity(Intent(this, PlotHistoryActivity::class.java))
                 R.id.menu_version_info -> showVersionInfoDialog()
             }
             true
         }
         popup.show()
+    }
+
+    // ----------------------------------------------------------------------------------
+    // Plot Mode: a worker walks between many plots in the field, pushing the same probe
+    // into the ground at each one. "Start" begins a measurement window at the current plot
+    // name; "Stop & Save" ends it and stores the AVERAGE of only the readings collected
+    // during that window. The brief readings taken in the air while walking to the next
+    // plot are never part of any window, so they are automatically excluded - the worker
+    // never has to manually mark them.
+    // ----------------------------------------------------------------------------------
+
+    private fun setupPlotModeUi() {
+        switchPlotMode.setOnCheckedChangeListener { _, isChecked ->
+            plotModeEnabled = isChecked
+            layoutPlotPanel.visibility = if (isChecked) View.VISIBLE else View.GONE
+            if (isChecked) {
+                refreshPlotNameSuggestions()
+                usbHelper.setPollIntervalMs(getPlotSampleIntervalMs())
+            } else {
+                if (plotSessionActive) cancelPlotSession(silent = true)
+                usbHelper.setPollIntervalMs(DEFAULT_CONTINUOUS_POLL_MS)
+            }
+        }
+        etPlotName.setOnFocusChangeListener { _, hasFocus -> if (hasFocus) etPlotName.showDropDown() }
+        btnStartPlot.setOnClickListener { startPlotSession() }
+        btnStopPlot.setOnClickListener { stopAndSavePlotSession() }
+        btnCancelPlot.setOnClickListener { cancelPlotSession(silent = false) }
+    }
+
+    private fun refreshPlotNameSuggestions() {
+        val names = dbHelper.getDistinctPlotNames()
+        etPlotName.setAdapter(ArrayAdapter(this, android.R.layout.simple_dropdown_item_1line, names))
+    }
+
+    private fun startPlotSession() {
+        val name = etPlotName.text.toString().trim()
+        if (name.isEmpty()) {
+            Toast.makeText(this, "הזן שם חלקה לפני תחילת המדידה", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (currentDeviceKey == null) {
+            Toast.makeText(this, "חבר חיישן לפני תחילת המדידה", Toast.LENGTH_SHORT).show()
+            return
+        }
+        plotSamples.clear()
+        plotSessionStartMillis = System.currentTimeMillis()
+        plotSessionActive = true
+        etPlotName.isEnabled = false
+        btnStartPlot.isEnabled = false
+        btnStopPlot.isEnabled = true
+        btnCancelPlot.isEnabled = true
+        updatePlotStatusText()
+    }
+
+    private fun stopAndSavePlotSession() {
+        if (!plotSessionActive) return
+        plotSessionActive = false
+        val name = etPlotName.text.toString().trim()
+        val sensorKeyAtSave = currentDeviceKey
+
+        if (plotSamples.isEmpty()) {
+            Toast.makeText(this, "לא התקבלו נתונים מהחיישן במהלך המדידה - לא נשמר", Toast.LENGTH_LONG).show()
+        } else {
+            val n = plotSamples.size.toDouble()
+            dbHelper.insertPlotVisit(
+                plotName = name,
+                sensorKey = sensorKeyAtSave,
+                startMillis = plotSessionStartMillis,
+                endMillis = System.currentTimeMillis(),
+                sampleCount = plotSamples.size,
+                temperatureC = plotSamples.sumOf { it.temperatureC } / n,
+                moisturePercent = plotSamples.sumOf { it.moisturePercent } / n,
+                ecUsCm = plotSamples.sumOf { it.ecUsCm } / n,
+                salinityMgL = plotSamples.sumOf { it.salinityMgL } / n,
+                nitrogenMgKg = plotSamples.sumOf { it.nitrogenMgKg } / n,
+                phosphorusMgKg = plotSamples.sumOf { it.phosphorusMgKg } / n,
+                potassiumMgKg = plotSamples.sumOf { it.potassiumMgKg } / n,
+                ph = plotSamples.sumOf { it.ph } / n
+            )
+            Toast.makeText(this, "נשמר: \"$name\" (${plotSamples.size} דגימות)", Toast.LENGTH_SHORT).show()
+            refreshPlotNameSuggestions()
+        }
+        resetPlotSessionUi()
+    }
+
+    private fun cancelPlotSession(silent: Boolean) {
+        plotSessionActive = false
+        plotSamples.clear()
+        resetPlotSessionUi()
+        if (!silent) Toast.makeText(this, "המדידה בוטלה - לא נשמר", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun resetPlotSessionUi() {
+        etPlotName.isEnabled = true
+        btnStartPlot.isEnabled = true
+        btnStopPlot.isEnabled = false
+        btnCancelPlot.isEnabled = false
+        tvPlotStatus.text = "מוכן למדידה חדשה"
+    }
+
+    private fun updatePlotStatusText() {
+        if (!plotSessionActive) return
+        val elapsedSec = (System.currentTimeMillis() - plotSessionStartMillis) / 1000
+        tvPlotStatus.text = "מודד... $elapsedSec שניות · ${plotSamples.size} דגימות"
+    }
+
+    private fun getPlotSampleIntervalMs(): Long =
+        prefs.getLong(KEY_PLOT_SAMPLE_INTERVAL_MS, DEFAULT_PLOT_SAMPLE_INTERVAL_MS)
+
+    /** Global (not per-sensor) setting: how often to sample the sensor while a plot measurement is running. */
+    private fun showPlotSamplingSettingsDialog() {
+        val currentMs = getPlotSampleIntervalMs()
+        val (prefillValue, prefillUnitIndex) = when {
+            currentMs % 3_600_000L == 0L -> Pair(currentMs / 3_600_000L, 2)
+            currentMs % 60_000L == 0L -> Pair(currentMs / 60_000L, 1)
+            else -> Pair(currentMs / 1000L, 0)
+        }
+
+        val valueInput = EditText(this).apply {
+            inputType = android.text.InputType.TYPE_CLASS_NUMBER
+            setText(prefillValue.toString())
+        }
+        val unitNames = arrayOf("שניות", "דקות", "שעות")
+        val unitSpinner = Spinner(this).apply {
+            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, unitNames)
+            setSelection(prefillUnitIndex)
+        }
+
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), dp(8))
+        }
+        container.addView(TextView(this).apply {
+            text = "קצב דגימת החיישן בזמן מדידת חלקה (כל כמה זמן לקחת מדידה):"
+        })
+        container.addView(valueInput)
+        container.addView(unitSpinner.apply {
+            (layoutParams as? LinearLayout.LayoutParams)?.topMargin = dp(8)
+        })
+
+        AlertDialog.Builder(this)
+            .setTitle("קצב דגימה - מצב חלקות")
+            .setView(container)
+            .setPositiveButton("שמור") { _, _ ->
+                val value = valueInput.text.toString().toLongOrNull()
+                if (value == null || value <= 0) {
+                    Toast.makeText(this, "ערך לא תקין - נשאר ללא שינוי", Toast.LENGTH_SHORT).show()
+                    return@setPositiveButton
+                }
+                val multiplier = when (unitSpinner.selectedItemPosition) {
+                    0 -> 1_000L
+                    1 -> 60_000L
+                    else -> 3_600_000L
+                }
+                val ms = (value * multiplier).coerceAtLeast(500L)
+                prefs.edit().putLong(KEY_PLOT_SAMPLE_INTERVAL_MS, ms).apply()
+                if (plotModeEnabled) usbHelper.setPollIntervalMs(ms)
+                Toast.makeText(this, "נשמר", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("ביטול", null)
+            .show()
     }
 
     /** Per-sensor dialog: name, plus this specific sensor's own save interval. */
