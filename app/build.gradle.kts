@@ -16,8 +16,8 @@ android {
         applicationId = "com.agsense.soilsensor"
         minSdk = 26
         targetSdk = 36
-        versionCode = 26
-        versionName = "1.9.2"
+        versionCode = 27
+        versionName = "1.10.0"
 
         buildConfigField("String", "BUILD_DATE", "\"$buildTimestamp\"")
     }
