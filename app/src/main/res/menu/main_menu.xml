@@ -7,6 +7,12 @@
         android:id="@+id/menu_history"
         android:title="היסטוריה" />
     <item
+        android:id="@+id/menu_plot_sampling_settings"
+        android:title="קצב דגימה - מצב חלקות" />
+    <item
+        android:id="@+id/menu_plot_history"
+        android:title="היסטוריית חלקות" />
+    <item
         android:id="@+id/menu_version_info"
         android:title="גרסה ותאריך עדכון" />
 </menu>
