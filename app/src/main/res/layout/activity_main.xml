@@ -28,6 +28,7 @@
                 android:padding="8dp"
                 android:text="⋮"
                 android:textSize="24sp"
+                android:textColor="#2B2B2B"
                 android:clickable="true"
                 android:focusable="true" />
         </LinearLayout>
@@ -40,7 +41,8 @@
             android:gravity="center"
             android:text="חיישן קרקע 1-8"
             android:textSize="22sp"
-            android:textStyle="bold" />
+            android:textStyle="bold"
+            android:textColor="#2B2B2B" />
 
         <Button
             android:id="@+id/btnConnect"
