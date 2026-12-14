@@ -26,11 +26,13 @@ class UsbSerialHelper(
     private val context: Context,
     private val slaveAddress: Int = 1,
     private val baudRate: Int = 9600,
-    private val pollIntervalMs: Long = 2000L,
+    initialPollIntervalMs: Long = 2000L,
     private val onReadingReceived: (SoilSensorReading) -> Unit,
     private val onStatus: (String) -> Unit,
     private val onDeviceInfo: (deviceKey: String, displayInfo: String) -> Unit = { _, _ -> }
 ) {
+    /** Mutable so Plot Mode can speed up/slow down sampling (seconds..hours) without reconnecting. */
+    private var pollIntervalMs: Long = initialPollIntervalMs
     companion object {
         private const val ACTION_USB_PERMISSION = "com.agsense.soilsensor.USB_PERMISSION"
         private const val REGISTER_COUNT = 8
@@ -184,6 +186,18 @@ class UsbSerialHelper(
         val serialPart = if (!serial.isNullOrBlank()) " · S/N: $serial" else ""
         val display = "מזהה חיישן: $vendorProduct (Android ID: ${device.deviceId})$serialPart"
         return key to display
+    }
+
+    /**
+     * Changes how often the sensor is polled while already connected (e.g. switching into/out
+     * of Plot Mode, or the user changing its sampling-rate setting). Takes effect immediately
+     * if a poll loop is currently running; otherwise it's just remembered for the next connect.
+     */
+    fun setPollIntervalMs(newIntervalMs: Long) {
+        pollIntervalMs = newIntervalMs.coerceAtLeast(200L)
+        if (pollRunnable != null) {
+            startPolling()
+        }
     }
 
     private fun startPolling() {
